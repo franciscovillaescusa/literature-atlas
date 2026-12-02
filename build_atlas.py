@@ -79,7 +79,12 @@ NEW_DAYS = 30   # papers added to the site within this many days are marked "New
 # arXiv asks API clients to identify themselves with contact details; anonymous clients may get HTTP 403
 UA = {"User-Agent": f"literature-atlas-builder/1.1 (+{REPO_URL})"}
 ARXIV_API = "https://export.arxiv.org/api/query"
-ARXIV_RETRY = (403, 429, 500, 502, 503, 504)  # 403: arXiv's temporary block of busy clients
+ARXIV_RETRY = (403, 429, 500, 502, 503, 504)
+ARXIV_403_ATTEMPTS = 3   # arXiv blocks some networks (e.g. GitHub's runners) with 403: then use ADS instead
+
+
+class ArxivBlocked(requests.HTTPError):
+    """arXiv refuses this client (HTTP 403); the arXiv metadata is then taken from ADS."""
 SEED = 0
 
 class Project:
@@ -161,7 +166,8 @@ def fetch_entries(pubs_url):
 
 
 def arxiv_get(params):
-    """One arXiv API request, backing off when arXiv blocks (403), rate-limits (429), is busy (5xx) or times out."""
+    """One arXiv API request, backing off when arXiv blocks (403), rate-limits (429), is busy (5xx) or times out.
+    A 403 that persists for ARXIV_403_ATTEMPTS attempts raises ArxivBlocked."""
     for attempt in range(6):
         try:
             r = requests.get(ARXIV_API, headers=UA, timeout=120, params=params)
@@ -170,6 +176,8 @@ def arxiv_get(params):
                 raise
             problem = type(e).__name__
         else:
+            if r.status_code == 403 and attempt == ARXIV_403_ATTEMPTS - 1:
+                raise ArxivBlocked(f"arXiv HTTP 403 Forbidden {ARXIV_403_ATTEMPTS} times", response=r)
             if r.status_code not in ARXIV_RETRY or attempt == 5:
                 break
             problem = f"HTTP {r.status_code}"
@@ -184,7 +192,17 @@ def same_surname(name, surname):
     return norm(name).endswith(norm(surname))
 
 
-def fetch_entries_arxiv(query, author, page=200):
+def fetch_entries_arxiv(query, author, page=200, previous=None):
+    try:
+        return fetch_entries_arxiv_api(query, author, page)
+    except ArxivBlocked as err:
+        if not ads_token():
+            raise
+        log(f"{err} -> paper list from an ADS search instead")
+        return fetch_entries_ads(query, author, page, previous)
+
+
+def fetch_entries_arxiv_api(query, author, page=200):
     """The paper list of a project whose source is an arXiv search (newest first), as entries like those of
     fetch_entries. Papers that do not list `author` (a surname) are skipped: a phrase search can also match
     e.g. two authors whose names contain its words."""
@@ -215,7 +233,19 @@ def fetch_entries_arxiv(query, author, page=200):
     return entries
 
 
-def fetch_arxiv(ids):
+def fetch_arxiv(ids, previous=None):
+    """Title, abstract, date and authors of each arXiv ID, from arXiv; from ADS if arXiv blocks us, keeping
+    what the current page shows (`previous`: its papers by ID) for papers it already has."""
+    try:
+        return fetch_arxiv_api(ids)
+    except ArxivBlocked as err:
+        if not ads_token():
+            raise
+        log(f"{err} -> arXiv metadata from ADS instead")
+        return fetch_arxiv_ads(ids, previous)
+
+
+def fetch_arxiv_api(ids):
     ns = {"a": "http://www.w3.org/2005/Atom"}
     out = {}
     for i in range(0, len(ids), 50):
@@ -311,7 +341,7 @@ def ads_token():
     return tok or None
 
 
-def ads_query(q, fl, rows=200, attempts=4):
+def ads_query(q, fl, rows=200, attempts=4, **extra):
     """One ADS search. Rate limits (429), server errors (5xx), timeouts and dropped connections are
     retried with growing waits (10, 20, 40 s); other errors (e.g. a bad token) fail at once."""
     tok = ads_token()
@@ -319,7 +349,7 @@ def ads_query(q, fl, rows=200, attempts=4):
         last = attempt == attempts - 1
         try:
             r = requests.get("https://api.adsabs.harvard.edu/v1/search/query", timeout=60,
-                             headers=dict(UA, Authorization=f"Bearer {tok}"), params={"q": q, "fl": fl, "rows": rows})
+                             headers=dict(UA, Authorization=f"Bearer {tok}"), params={"q": q, "fl": fl, "rows": rows, **extra})
         except requests.RequestException as err:
             if last:
                 raise RuntimeError(f"ADS request failed: {err}") from err
@@ -390,6 +420,115 @@ def fetch_ads_references(bibcodes):
     return out
 
 
+ARXIV_ID_RE = re.compile(r"^arXiv:(.+)$", re.I)
+
+
+def ads_arxiv_id(doc):
+    """The arXiv ID of an ADS record (from identifiers like 'arXiv:2601.00001'), or None."""
+    for ident in doc.get("identifier", []):
+        m = ARXIV_ID_RE.match(ident)
+        if m:
+            return re.sub(r"v\d+$", "", m.group(1))
+    return None
+
+
+def arxiv_id_month(aid):
+    """'2611.17299' -> '2026-11'; 'astro-ph/0601001' -> '2006-01'."""
+    m = re.match(r"^(?:[a-z-]+(?:\.[A-Z]{2})?/)?(\d{2})(\d{2})", aid)
+    if not m:
+        return ""
+    yy = int(m.group(1))
+    return f"{2000 + yy if yy < 91 else 1900 + yy}-{m.group(2)}"
+
+
+def ads_as_arxiv(doc, aid):
+    """An ADS record in the form fetch_arxiv returns. The date is when ADS listed the paper if that falls in
+    the arXiv ID's month, else the month itself. ADS gives the journal abstract once a paper is published
+    (the publisher's copyright), so only records still under their arXiv bibcode count as arXiv abstracts."""
+    month, entry = arxiv_id_month(aid), (doc.get("entry_date") or "")[:10]
+    return {"title": " ".join(((doc.get("title") or [""])[0]).split()),
+            "abstract": " ".join((doc.get("abstract") or "").split()),
+            "published": entry if month and entry.startswith(month) else month or entry,
+            "authors": [ads_author(x) for x in doc.get("author", [])],
+            "source": "ads", "journal_abstract": "arXiv" not in doc.get("bibcode", "")}
+
+
+ADS_ARXIV_FL = "bibcode,identifier,title,abstract,author,entry_date"
+
+
+def fetch_arxiv_ads(ids, previous=None):
+    """fetch_arxiv from ADS, for when arXiv blocks the API (see ArxivBlocked). Papers already on the page with
+    their full arXiv abstract (`previous`) keep that abstract, title and date: ADS often has only the journal
+    abstract, which may be shown only as an excerpt."""
+    out, want, previous = {}, set(ids), previous or {}
+    for i in range(0, len(ids), 40):
+        chunk = ids[i:i + 40]
+        for d in ads_query("identifier:(" + " OR ".join(f'"arXiv:{a}"' for a in chunk) + ")", ADS_ARXIV_FL,
+                           rows=len(chunk) + 20):
+            aid = ads_arxiv_id(d)
+            if aid in want and aid not in out:
+                out[aid] = ads_as_arxiv(d, aid)
+                old = previous.get(aid)
+                if old and not old.get("abx") and old.get("ab"):
+                    out[aid].update(title=old["t"], abstract=old["ab"], journal_abstract=False)
+                    if old.get("names"):
+                        out[aid]["authors"] = old["names"]   # ADS can misparse names (see fetch_entries_ads)
+                    if old.get("d") and not old.get("dq"):
+                        out[aid]["published"] = old["d"]
+        log(f"arXiv metadata from ADS: {len(out)}/{len(ids)}")
+        time.sleep(1)
+    return out
+
+
+def arxiv_query_to_ads(query):
+    """An arXiv API search_query (au:, ti:, abs:, AND/OR/ANDNOT) as an ADS query."""
+    q = re.sub(r"\bau:", "author:", query)
+    q = re.sub(r"\bti:", "title:", q)
+    q = re.sub(r"\bANDNOT\b", "NOT", q)
+    if re.search(r"\b(cat|all|co|jr|rn|id):", q):
+        sys.exit(f"cannot translate the arXiv query {query!r} to ADS")
+    return q
+
+
+def fetch_entries_ads(query, author, page=200, previous=None):
+    """fetch_entries_arxiv from an ADS search (newest first), keeping papers that have an arXiv ID. ADS misses
+    papers whose author names it parsed wrongly (e.g. 'Navarro, Francisco Villaescusa-'), so every paper of
+    the current page (`previous`, found by an earlier arXiv search) is kept too."""
+    q = arxiv_query_to_ads(query)
+    entries, skipped, seen, start = [], [], set(), 0
+    while True:
+        docs = ads_query(q, ADS_ARXIV_FL, rows=page, start=start, sort="date desc")
+        for d in docs:
+            aid = ads_arxiv_id(d)
+            if not aid or aid in seen:
+                continue
+            seen.add(aid)
+            authors = [ads_author(x) for x in d.get("author", [])]
+            if not any(same_surname(a, author) for a in authors):
+                skipped.append(aid)
+                continue
+            entries.append({"n": len(entries) + 1, "title": " ".join(((d.get("title") or [""])[0]).split()),
+                            "authors": authors, "label": "arXiv", "url": f"https://arxiv.org/abs/{aid}",
+                            "arxiv": aid, "bibcode": None})
+        start += len(docs)
+        if len(docs) < page:
+            break
+        time.sleep(1)
+    kept = [aid for aid in (previous or {}) if aid not in seen and re.match(r"^(\d{4}\.\d{4,5}|[a-z.-]+(\.[A-Z]{2})?/\d{7})$", aid, re.I)]
+    for aid in kept:
+        old = previous[aid]
+        entries.append({"n": 0, "title": old.get("t", ""), "authors": old.get("names", []), "label": "arXiv",
+                        "url": f"https://arxiv.org/abs/{aid}", "arxiv": aid, "bibcode": None})
+    if kept:
+        log(f"ADS search missed {len(kept)} paper(s) of the current page, kept: {kept}")
+    # newest first, as arXiv lists them: ADS sorts by the journal issue date
+    entries.sort(key=lambda e: (arxiv_id_month(e["arxiv"]), e["arxiv"].rsplit("/", 1)[-1]), reverse=True)
+    for n, e in enumerate(entries, 1):
+        e["n"] = n
+    log(f"ADS search: {len(entries)} papers with arXiv IDs" + (f"; skipped {len(skipped)} without {author}" if skipped else ""))
+    return entries
+
+
 PENDING_CACHE = {}  # fresh downloads, written to the cache only after the sanity checks pass
 
 
@@ -412,6 +551,14 @@ def previous_data(path):
         return json.loads(blob)
     except (OSError, IndexError, ValueError, KeyError):
         return None
+
+
+def previous_papers(prev):
+    """The papers of an earlier build of the page (previous_data) by ID, with their author names ("names")."""
+    if not prev:
+        return {}
+    names = prev.get("authors", [])
+    return {p["id"]: dict(p, names=[names[i] for i in p.get("au", []) if i < len(names)]) for p in prev.get("papers", [])}
 
 
 def fetch_date(cache, offline):
@@ -937,7 +1084,9 @@ def make_records(entries, arx, s2, ads_rec, ads_cit):
                      "doi": (p.get("externalIds") or {}).get("DOI") or ((rec or {}).get("doi") or [""])[0],
                      "s2": p, "dq": False,
                      # journal abstracts from ADS are the publisher's copyright: publish only an excerpt
-                     "excerpt": bool(rec) and not (ax and ax in arx)})
+                     # (also when the arXiv metadata came from ADS and ADS has the journal version)
+                     "excerpt": (bool(rec) and not (ax and ax in arx))
+                                or bool(ax and ax in arx and arx[ax].get("journal_abstract"))})
     return recs
 
 
@@ -1333,12 +1482,15 @@ def main():
     os.makedirs(args.cache, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 
+    prev = previous_data(args.out)
+    prev_papers = previous_papers(prev)   # used only if arXiv blocks us and ADS stands in
     src = proj.source
-    entries = load_or_fetch(args.cache, "entries.json", (lambda: fetch_entries_arxiv(src["query"], src["author"])) if src
+    entries = load_or_fetch(args.cache, "entries.json", (lambda: fetch_entries_arxiv(src["query"], src["author"],
+                                                                                    previous=prev_papers)) if src
                             else (lambda: fetch_entries(proj.pubs_url)), args.offline)
     ax_ids = [e["arxiv"] for e in entries if e["arxiv"]]
     bibs = [e["bibcode"] for e in entries if e["bibcode"]]
-    arx = load_or_fetch(args.cache, "arxiv.json", lambda: fetch_arxiv(ax_ids), args.offline)
+    arx = load_or_fetch(args.cache, "arxiv.json", lambda: fetch_arxiv(ax_ids, prev_papers), args.offline)
     ads_rec = load_or_fetch(args.cache, "ads_records.json", lambda: fetch_ads_records(bibs), args.offline)
     s2_matches = json.load(open(args.s2_matches)) if os.path.exists(args.s2_matches) else {}
     s2 = load_or_fetch(args.cache, "s2.json", lambda: fetch_semantic_scholar(entries, ads_rec, s2_matches), args.offline)
@@ -1351,7 +1503,6 @@ def main():
         ads_refs = load_or_fetch(args.cache, "ads_refs.json", lambda: fetch_ads_references(all_bibs), args.offline)
 
     fetched = fetch_date(args.cache, args.offline)
-    prev = previous_data(args.out)
     problems = sanity_check(entries, arx, s2, len(prev["papers"]) if prev else None)
     if problems:
         msg = "\n  - ".join(["sanity checks failed:"] + problems)

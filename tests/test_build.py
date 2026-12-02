@@ -325,11 +325,126 @@ def test_arxiv_get_retries_a_403_block_and_identifies_itself(B, monkeypatch):
 
 def test_arxiv_get_gives_up_after_six_attempts(B, monkeypatch):
     calls = []
-    monkeypatch.setattr(B.requests, "get", lambda *a, **k: calls.append(1) or ArxivResponse(403))
+    monkeypatch.setattr(B.requests, "get", lambda *a, **k: calls.append(1) or ArxivResponse(503))
     monkeypatch.setattr(B.time, "sleep", lambda s: None)
     with pytest.raises(requests.HTTPError):
         B.arxiv_get({"id_list": "2601.00001"})
     assert len(calls) == 6
+
+
+def test_arxiv_get_reports_a_persistent_403_as_a_block(B, monkeypatch):
+    calls = []
+    monkeypatch.setattr(B.requests, "get", lambda *a, **k: calls.append(1) or ArxivResponse(403))
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    with pytest.raises(B.ArxivBlocked):
+        B.arxiv_get({"id_list": "2601.00001"})
+    assert len(calls) == B.ARXIV_403_ATTEMPTS
+
+
+def blocked(*a, **k):
+    raise B_module().ArxivBlocked("arXiv HTTP 403 Forbidden 3 times")
+
+
+def B_module():
+    import build_atlas
+    return build_atlas
+
+
+ADS_DOCS = [  # a preprint (arXiv bibcode) and a published paper (journal bibcode) as ADS returns them
+    {"bibcode": "2026arXiv261117299D", "identifier": ["2026arXiv261117299D", "arXiv:2611.17299", "10.48550/arXiv.2611.17299"],
+     "title": ["A  preprint"], "abstract": "Preprint abstract.", "author": ["Doe, Ann", "Roe, B."], "entry_date": "2026-11-27T00:00:00Z"},
+    {"bibcode": "2026ApJ...901...12D", "identifier": ["arXiv:2601.00001", "2026arXiv260100001D", "10.3847/xyz"],
+     "title": ["A published paper"], "abstract": "Journal abstract.", "author": ["Doe, Ann"], "entry_date": "2026-05-03T00:00:00Z"},
+]
+
+
+def test_fetch_arxiv_falls_back_to_ads_when_arxiv_blocks(B, monkeypatch):
+    # Dec 2026: arXiv answers GitHub's runners with 403 whatever the client sends
+    monkeypatch.setattr(B, "fetch_arxiv_api", blocked)
+    monkeypatch.setattr(B, "ads_token", lambda: "tok")
+    monkeypatch.setattr(B, "ads_query", lambda q, fl, **k: ADS_DOCS)
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    got = B.fetch_arxiv(["2611.17299", "2601.00001"])
+    assert got["2611.17299"] == {"title": "A preprint", "abstract": "Preprint abstract.", "published": "2026-11-27",
+                                 "authors": ["Ann Doe", "B. Roe"], "source": "ads", "journal_abstract": False}
+    # ADS listed the published paper months after its arXiv month: the date falls back to the month
+    assert got["2601.00001"]["published"] == "2026-01" and got["2601.00001"]["journal_abstract"] is True
+
+
+def test_fetch_arxiv_without_ads_token_still_fails_when_blocked(B, monkeypatch):
+    monkeypatch.setattr(B, "fetch_arxiv_api", blocked)
+    monkeypatch.setattr(B, "ads_token", lambda: None)
+    with pytest.raises(B.ArxivBlocked):
+        B.fetch_arxiv(["2601.00001"])
+
+
+def test_journal_abstracts_from_the_ads_fallback_are_excerpted(B, monkeypatch):
+    monkeypatch.setattr(B, "fetch_arxiv_api", blocked)
+    monkeypatch.setattr(B, "ads_token", lambda: "tok")
+    monkeypatch.setattr(B, "ads_query", lambda q, fl, **k: ADS_DOCS)
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    arx = B.fetch_arxiv(["2611.17299", "2601.00001"])
+    entries = [{"arxiv": a, "bibcode": None, "title": "x", "authors": [], "label": "arXiv",
+                "url": f"https://arxiv.org/abs/{a}"} for a in ("2611.17299", "2601.00001")]
+    recs = B.make_records(entries, arx, [None, None], {}, {})
+    assert [r["excerpt"] for r in recs] == [False, True]
+
+
+def test_ads_fallback_keeps_the_abstracts_the_page_already_shows(B, monkeypatch):
+    # without this, 80% of the fvillaescusa abstracts became excerpts (ADS has the journal abstract)
+    monkeypatch.setattr(B, "fetch_arxiv_api", blocked)
+    monkeypatch.setattr(B, "ads_token", lambda: "tok")
+    monkeypatch.setattr(B, "ads_query", lambda q, fl, **k: ADS_DOCS)
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    previous = {"2601.00001": {"id": "2601.00001", "t": "arXiv title", "ab": "Full arXiv abstract.", "abx": 0,
+                               "d": "2026-01-05", "dq": 0, "names": ["Ann Doe", "Cy Poe"]}}
+    got = B.fetch_arxiv(["2611.17299", "2601.00001"], previous)
+    assert got["2601.00001"]["abstract"] == "Full arXiv abstract." and got["2601.00001"]["title"] == "arXiv title"
+    assert got["2601.00001"]["published"] == "2026-01-05" and got["2601.00001"]["journal_abstract"] is False
+    assert got["2601.00001"]["authors"] == ["Ann Doe", "Cy Poe"]
+    assert got["2611.17299"]["abstract"] == "Preprint abstract."      # new paper: from ADS
+    # an excerpt on the current page is not reused as if it were a full abstract
+    previous["2601.00001"]["abx"] = 1
+    assert B.fetch_arxiv(["2601.00001"], previous)["2601.00001"]["journal_abstract"] is True
+
+
+def test_fetch_entries_falls_back_to_an_ads_search(B, monkeypatch):
+    queries = []
+    def ads_query(q, fl, rows=200, start=0, sort=None, **k):
+        queries.append((q, start, sort))
+        docs = ADS_DOCS[::-1] + [{"bibcode": "2025PhRvD..1..1X", "identifier": ["arXiv:2512.00003"], "title": ["Other"],
+                            "author": ["Doecker, Z."]},          # matches the words, not the surname: skipped
+                           {"bibcode": "2025Thesis", "identifier": ["10.1/abc"], "title": ["No arXiv"],
+                            "author": ["Doe, Ann"]}]             # no arXiv ID: skipped
+        return docs[start:start + rows]
+    monkeypatch.setattr(B, "fetch_entries_arxiv_api", blocked)
+    monkeypatch.setattr(B, "ads_token", lambda: "tok")
+    monkeypatch.setattr(B, "ads_query", ads_query)
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    got = B.fetch_entries_arxiv('au:"Doe"', "Doe", page=2)
+    assert [e["arxiv"] for e in got] == ["2611.17299", "2601.00001"] and [e["n"] for e in got] == [1, 2]
+    assert got[0]["authors"] == ["Ann Doe", "B. Roe"] and got[0]["url"] == "https://arxiv.org/abs/2611.17299"
+    assert queries[0] == ('author:"Doe"', 0, "date desc") and [s for _, s, _ in queries] == [0, 2, 4]
+
+
+def test_ads_search_keeps_papers_of_the_current_page_it_misses(B, monkeypatch):
+    # ADS lists some papers under 'Navarro, Francisco Villaescusa-', so its author search misses them
+    monkeypatch.setattr(B, "fetch_entries_arxiv_api", blocked)
+    monkeypatch.setattr(B, "ads_token", lambda: "tok")
+    monkeypatch.setattr(B, "ads_query", lambda q, fl, rows=200, start=0, **k: ADS_DOCS[start:start + rows])
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    prev = {"authors": ["Ann Doe", "Cy Poe"],
+            "papers": [{"id": "2606.30855", "t": "Missed by ADS", "au": [1, 0]}, {"id": "2611.17299", "t": "x", "au": [0]},
+                       {"id": "2020ApJ...1..1X", "t": "Not an arXiv ID", "au": [0]}]}
+    got = B.fetch_entries_arxiv('au:"Doe"', "Doe", previous=B.previous_papers(prev))
+    assert [e["arxiv"] for e in got] == ["2611.17299", "2606.30855", "2601.00001"] and [e["n"] for e in got] == [1, 2, 3]
+    assert got[1]["title"] == "Missed by ADS" and got[1]["authors"] == ["Cy Poe", "Ann Doe"]
+
+
+@pytest.mark.parametrize("aid, month", [("2611.17299", "2026-11"), ("0704.0001", "2007-04"),
+                                        ("astro-ph/0601001", "2006-01"), ("math.GT/9912001", "1999-12")])
+def test_arxiv_id_month(B, aid, month):
+    assert B.arxiv_id_month(aid) == month
 
 
 def test_fetch_arxiv_uses_the_retrying_request(B, monkeypatch):
