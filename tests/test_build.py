@@ -301,6 +301,46 @@ def test_arxiv_search_source_pages_and_checks_the_author(B, monkeypatch):
     assert got[0]["url"] == "https://arxiv.org/abs/2601.00001" and got[0]["bibcode"] is None
 
 
+class ArxivResponse:
+    def __init__(self, status, text=""):
+        self.status_code, self.text = status, text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} Client Error")
+
+
+def test_arxiv_get_retries_a_403_block_and_identifies_itself(B, monkeypatch):
+    # Dec 2026: arXiv answered every request from the update job with 403; it must be retried, not fatal
+    answers, calls = [ArxivResponse(403), ArxivResponse(429), ArxivResponse(200, "<feed/>")], []
+    def get(url, headers, timeout, params):
+        calls.append((url, headers))
+        return answers.pop(0)
+    monkeypatch.setattr(B.requests, "get", get)
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    assert B.arxiv_get({"id_list": "2601.00001"}) == "<feed/>" and len(calls) == 3
+    url, headers = calls[0]
+    assert url.startswith("https://export.arxiv.org/") and B.REPO_URL in headers["User-Agent"]
+
+
+def test_arxiv_get_gives_up_after_six_attempts(B, monkeypatch):
+    calls = []
+    monkeypatch.setattr(B.requests, "get", lambda *a, **k: calls.append(1) or ArxivResponse(403))
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    with pytest.raises(requests.HTTPError):
+        B.arxiv_get({"id_list": "2601.00001"})
+    assert len(calls) == 6
+
+
+def test_fetch_arxiv_uses_the_retrying_request(B, monkeypatch):
+    monkeypatch.setattr(B, "arxiv_get", lambda params: '<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+                        '<id>http://arxiv.org/abs/2601.00001v1</id><title>A  paper</title><summary>Abs</summary>'
+                        '<published>2026-01-02T00:00:00Z</published><author><name>Ann Doe</name></author></entry></feed>')
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    assert B.fetch_arxiv(["2601.00001"]) == {"2601.00001": {"title": "A paper", "abstract": "Abs",
+                                                            "published": "2026-01-02", "authors": ["Ann Doe"]}}
+
+
 def test_arxiv_search_source_refuses_a_short_answer(B, monkeypatch):
     monkeypatch.setattr(B, "arxiv_get", lambda params: feed(5, [("2601.00001", ["Ann Doe"])]) if params["start"] == 0 else feed(5, []))
     monkeypatch.setattr(B.time, "sleep", lambda s: None)

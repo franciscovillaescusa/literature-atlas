@@ -76,7 +76,10 @@ from sklearn.manifold import TSNE
 
 REPO_URL = "https://github.com/franciscovillaescusa/literature-atlas"
 NEW_DAYS = 30   # papers added to the site within this many days are marked "New"
-UA = {"User-Agent": "literature-atlas-builder/1.0"}
+# arXiv asks API clients to identify themselves with contact details; anonymous clients may get HTTP 403
+UA = {"User-Agent": f"literature-atlas-builder/1.1 (+{REPO_URL})"}
+ARXIV_API = "https://export.arxiv.org/api/query"
+ARXIV_RETRY = (403, 429, 500, 502, 503, 504)  # 403: arXiv's temporary block of busy clients
 SEED = 0
 
 class Project:
@@ -158,12 +161,19 @@ def fetch_entries(pubs_url):
 
 
 def arxiv_get(params):
-    """One arXiv API request, backing off when arXiv rate-limits (HTTP 429) or is busy (503)."""
+    """One arXiv API request, backing off when arXiv blocks (403), rate-limits (429), is busy (5xx) or times out."""
     for attempt in range(6):
-        r = requests.get("http://export.arxiv.org/api/query", headers=UA, timeout=120, params=params)
-        if r.status_code not in (429, 503):
-            break
-        log(f"arXiv HTTP {r.status_code}, retrying in {15 * (attempt + 1)} s...")
+        try:
+            r = requests.get(ARXIV_API, headers=UA, timeout=120, params=params)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            if attempt == 5:
+                raise
+            problem = type(e).__name__
+        else:
+            if r.status_code not in ARXIV_RETRY or attempt == 5:
+                break
+            problem = f"HTTP {r.status_code}"
+        log(f"arXiv {problem}, retrying in {15 * (attempt + 1)} s...")
         time.sleep(15 * (attempt + 1))
     r.raise_for_status()
     return r.text
@@ -210,15 +220,8 @@ def fetch_arxiv(ids):
     out = {}
     for i in range(0, len(ids), 50):
         chunk = ids[i:i + 50]
-        for attempt in range(6):  # back off when arXiv rate-limits (HTTP 429) or is busy (503)
-            r = requests.get("http://export.arxiv.org/api/query", headers=UA, timeout=120,
-                             params={"id_list": ",".join(chunk), "max_results": len(chunk)})
-            if r.status_code not in (429, 503):
-                break
-            log(f"arXiv HTTP {r.status_code}, retrying in {15 * (attempt + 1)} s...")
-            time.sleep(15 * (attempt + 1))
-        r.raise_for_status()
-        for e in ET.fromstring(r.text).findall("a:entry", ns):
+        text = arxiv_get({"id_list": ",".join(chunk), "max_results": len(chunk)})
+        for e in ET.fromstring(text).findall("a:entry", ns):
             aid = re.sub(r"v\d+$", "", e.find("a:id", ns).text.rsplit("/abs/", 1)[-1])
             out[aid] = {
                 "title": " ".join(e.find("a:title", ns).text.split()),
